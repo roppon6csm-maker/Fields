@@ -36,7 +36,7 @@ const firebaseConfig = {
     appId: "1:563406816716:web:f4e638d73684952e634969"
 };
 const APP_ID = "papikko-song-amida";
-const APP_VER = "3.4.2";
+const APP_VER = "3.4.3";
 if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 
@@ -85,6 +85,7 @@ function App() {
     const [roomIdInput, setRoomIdInput] = useState('');
     const [nickname, setNickname] = useState('');
     const [pendingStart, setPendingStart] = useState(null);
+    const [claimHint, setClaimHint] = useState(null);
     const [selectedAvatarId, setSelectedAvatarId] = useState(AVATARS[0].id);
     const [error, setError] = useState(null);
     const [animatingUsers, setAnimatingUsers] = useState([]);
@@ -269,6 +270,7 @@ function App() {
                 tx.update(pRef, { startIndex: idx });
             });
             setPendingStart(null);
+            setClaimHint(null);
         } catch (e) {
             setPendingStart(null);
             setError(e.message === 'taken' ? 'その場所は先に取られました' : '場所を取れませんでした');
@@ -416,6 +418,15 @@ function App() {
                             <button onClick={copyInvite} className="bg-blue-50 text-blue-600 text-[8px] font-black px-3 py-0.5 rounded-full">{copySuccess ? 'コピーしました' : '招待リンクをコピー'}</button>
                         </div>
                     </div>
+                    {step === 'lobby' && participants.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                            {participants.map(p => {
+                                const av = AVATARS.find(a => a.id === p.avatarId);
+                                const st = (p.startIndex === null || p.startIndex === undefined) ? 'スタート未取得' : `${Number(p.startIndex) + 1}番・線${Math.min(2, (p.lines || []).length)}/2`;
+                                return <span key={p.id} className="inline-flex items-center gap-1 bg-white border rounded-full pl-1 pr-2 py-0.5 text-[10px] font-bold text-slate-600">{av && <img src={av.face} className="w-4 h-4" />}{p.nickname}（{st}）</span>;
+                            })}
+                        </div>
+                    )}
                     <div className="flex-1 bg-white rounded-[2rem] border-2 flex flex-col overflow-hidden">
                         {step === 'lobby' && !hostOnly && (
                             <div className={`p-3 border-b ${entryDone ? 'bg-emerald-50' : 'bg-amber-50'}`}>
@@ -423,6 +434,7 @@ function App() {
                                     {entryDone ? 'エントリー完了' : myStart === null ? 'スタート地点を選んで下さい' : myL >= 2 ? 'あみだ線 2/2。エントリー完了を押してください' : '好きな場所をタップしてあみだ線を2本増やして下さい'}
                                 </p>
                                 <p className="text-[11px] font-bold text-slate-500">{entryDone ? 'この画面を閉じても参加は残ります' : myStart === null ? '縦線の上端をタップして場所を取ってください。決めたら変更できません' : `横線 ${myL}/2。置いた線はやり直しできません`}</p>
+                                {claimHint && <p className="text-[11px] font-black text-red-600 mt-1">{claimHint}</p>}
                             </div>
                         )}
                         {step === 'lobby' && hostOnly && (
@@ -439,7 +451,9 @@ function App() {
                                 myL={myL}
                                 canDraw={!hostOnly && !closed && !entryDone && myStart !== null && pendingStart === null}
                                 canClaim={!!myP && !hostOnly && !closed && myStart === null && pendingStart === null}
-                                onSelectStart={(i) => setPendingStart(i)}
+                                onSelectStart={(i) => { setClaimHint(null); setPendingStart(i); }}
+                                onOccupiedTap={(col) => { const occ = participants.find(q => q.startIndex !== null && q.startIndex !== undefined && Number(q.startIndex) === col); setClaimHint(occ ? `${col + 1}番は${occ.nickname}さんが取得済みです。空いている番号を選んでください` : `${col + 1}番は取得済みです。空いている番号を選んでください`); }}
+                                onClaimMiss={() => setClaimHint('場所を取るには、上の番号のあたり（縦線の上端）をタップしてください')}
                                 revealGoals={revealGoals}
                                 revealNames={closed && goalsRevealed}
                             />
@@ -538,7 +552,7 @@ function CreateRoomView({ onCreate, onCancel }) {
     );
 }
 
-function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, animationProgress, myL, canDraw, canClaim, onSelectStart, revealGoals, revealNames }) {
+function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, animationProgress, myL, canDraw, canClaim, onSelectStart, onOccupiedTap, onClaimMiss, revealGoals, revealNames }) {
     const containerRef = useRef(null);
     const [dim, setDim] = useState({ w: 0, h: 0 });
     useEffect(() => {
@@ -568,10 +582,11 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
         const x = e.clientX - r.left, y = e.clientY - r.top, p = 30;
         const s = (dim.w - p * 2) / Math.max(1, room.lineCount - 1);
         if (canClaim) {
-            if (y > 80) return;
+            if (y > 80) { if (onClaimMiss) onClaimMiss(); return; }
             const col = Math.max(0, Math.min(Math.round((x - p) / s), room.lineCount - 1));
             const occupied = participants.some(q => q.startIndex !== null && q.startIndex !== undefined && Number(q.startIndex) === col) || (room.takenStarts && room.takenStarts[String(col)]);
             if (!occupied) onSelectStart(col);
+            else if (onOccupiedTap) onOccupiedTap(col);
             return;
         }
         if (!canDraw || myL >= 2) return;
