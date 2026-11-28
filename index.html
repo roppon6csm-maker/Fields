@@ -36,7 +36,7 @@ const firebaseConfig = {
     appId: "1:563406816716:web:f4e638d73684952e634969"
 };
 const APP_ID = "papikko-song-amida";
-const APP_VER = "3.3.6";
+const APP_VER = "3.3.7";
 if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 
@@ -95,8 +95,11 @@ function App() {
     const [hostOnly, setHostOnly] = useState(false);
     const [entryDone, setEntryDone] = useState(false);
     const [claimedHost, setClaimedHost] = useState(false);
+    const [goalsRevealed, setGoalsRevealed] = useState(false);
     const addingRef = useRef(false);
     const booted = useRef(false);
+    const stepRef = useRef(step);
+    stepRef.current = step;
 
     useEffect(() => {
         if (booted.current) return;
@@ -110,6 +113,10 @@ function App() {
         setEntryDone(localStorage.getItem(entryKey(room.id, uid)) === '1');
         setHostOnly(localStorage.getItem(hostOnlyKey(room.id, uid)) === '1');
         setClaimedHost(readHosts().includes(room.id));
+        setHasViewedMine(false);
+        setGoalsRevealed(false);
+        setAnimatingUsers([]);
+        setAnimationProgress(0);
         setPartsReady(false);
         const unsubR = roomDoc(room.id).onSnapshot((s) => {
             if (!s.exists) return;
@@ -124,11 +131,11 @@ function App() {
             setParticipants(list);
             setPartsReady(true);
             const me = list.find(p => p.uid === uid);
-            if (me) setLocalLines(prev => Math.max(prev, (me.lines || []).length));
-            if (me && step === 'register') setStep('lobby');
+            if (me) setLocalLines((me.lines || []).length);
+            if (me && stepRef.current === 'register') setStep('lobby');
         }, (e) => setError('参加者を読めません: ' + (e.code || e.message)));
         return () => { unsubR(); unsubP(); };
-    }, [room?.id, step, uid]);
+    }, [room?.id, uid]);
 
     const createRoom = async (config) => {
         setError(null);
@@ -156,7 +163,9 @@ function App() {
         if (!id) { setError('IDを入力してください'); return; }
         setLoading(true);
         setError(null);
+        let timedOut = false;
         const timer = setTimeout(() => {
+            timedOut = true;
             setError('接続がタイムアウトしました');
             setStep('home');
             setLoading(false);
@@ -164,6 +173,7 @@ function App() {
         try {
             const s = await roomDoc(id).get();
             clearTimeout(timer);
+            if (timedOut) return;
             if (!s.exists) {
                 setError('部屋が見つかりません');
                 setStep('home');
@@ -177,6 +187,7 @@ function App() {
             setEntryDone(localStorage.getItem(entryKey(id, uid)) === '1');
             setHostOnly(localStorage.getItem(hostOnlyKey(id, uid)) === '1');
             const ps = await partDoc(id, uid).get();
+            if (timedOut) return;
             if (data.status === 'closed') setStep('result');
             else if (ps.exists) setStep('lobby');
             else setStep('register');
@@ -201,6 +212,7 @@ function App() {
         try {
             await db.runTransaction(async (tx) => {
                 const rRef = roomDoc(room.id);
+                const pRef = partDoc(room.id, uid);
                 const snap = await tx.get(rRef);
                 if (!snap.exists) throw new Error('missing');
                 if (snap.data().status !== 'open') throw new Error('closed');
@@ -208,10 +220,17 @@ function App() {
                 const key = String(selectedStartIndex);
                 if (taken[key] && taken[key] !== uid) throw new Error('taken');
                 if (participants.some(p => Number(p.startIndex) === selectedStartIndex && p.uid !== uid)) throw new Error('taken');
-                tx.update(rRef, { [`takenStarts.${key}`]: uid });
-                tx.set(partDoc(room.id, uid), {
+                const prevSnap = await tx.get(pRef);
+                const prev = prevSnap.exists ? prevSnap.data() : null;
+                const roomUpdate = { [`takenStarts.${key}`]: uid };
+                if (prev && Number(prev.startIndex) !== selectedStartIndex) {
+                    const oldKey = String(Number(prev.startIndex));
+                    if (taken[oldKey] === uid) roomUpdate[`takenStarts.${oldKey}`] = firebase.firestore.FieldValue.delete();
+                }
+                tx.update(rRef, roomUpdate);
+                tx.set(pRef, {
                     uid, nickname: nickname.trim(), startIndex: selectedStartIndex,
-                    avatarId: selectedAvatarId, lines: []
+                    avatarId: selectedAvatarId, lines: (prev && prev.lines) || []
                 });
             });
             localStorage.removeItem(hostOnlyKey(room.id, uid));
@@ -244,12 +263,16 @@ function App() {
         const me = participants.find(p => p.uid === uid);
         const current = Math.max((me?.lines || []).length, localLines);
         if (current >= 2) return;
+        const allLines = participants.flatMap(p => p.lines || []);
+        const tooClose = allLines.some(l => Math.abs(Number(l.y) - yp) < 8 && Math.abs(Number(l.lineIndex) - idx) <= 1);
+        if (tooClose) { setError('その高さの近くには、すでに線があります'); return; }
         addingRef.current = true;
         setLocalLines(current + 1);
         try {
             await partDoc(room.id, uid).update({
                 lines: firebase.firestore.FieldValue.arrayUnion({ lineIndex: idx, y: yp })
             });
+            setError(null);
         } catch (e) {
             setLocalLines((me?.lines || []).length);
             setError('線を保存できませんでした');
@@ -260,7 +283,11 @@ function App() {
 
     const closeRoom = async () => {
         if (!room || !isHost || participants.length < room.lineCount) return;
-        await roomDoc(room.id).update({ status: 'closed' });
+        try {
+            await roomDoc(room.id).update({ status: 'closed' });
+        } catch (e) {
+            setError('締め切れませんでした（' + (e.code || e.message) + '）');
+        }
     };
 
     const copyInvite = async () => {
@@ -270,7 +297,7 @@ function App() {
         setTimeout(() => setCopySuccess(false), 2000);
     };
 
-    const play = (users, ms) => {
+    const play = (users, ms, onDone) => {
         setAnimatingUsers(users);
         setAnimationProgress(0);
         const s = performance.now();
@@ -278,6 +305,7 @@ function App() {
             const p = Math.min((t - s) / ms, 1);
             setAnimationProgress(p);
             if (p < 1) requestAnimationFrame(animate);
+            else if (onDone) onDone();
         };
         requestAnimationFrame(animate);
     };
@@ -289,7 +317,7 @@ function App() {
     const closed = room?.status === 'closed';
     const isHost = !!(room && (room.creatorUid === uid || claimedHost || readHosts().includes(room.id)));
     const full = !!(room && participants.length >= room.lineCount);
-    const revealGoals = closed && (isHost || hasViewedMine);
+    const revealGoals = closed && goalsRevealed;
     const occupant = (i) => participants.find(p => Number(p.startIndex) === i);
     const slotTaken = (i) => {
         const person = occupant(i);
@@ -379,7 +407,7 @@ function App() {
                                 myL={myL}
                                 canDraw={!hostOnly && !closed && !entryDone}
                                 revealGoals={revealGoals}
-                                revealNames={closed && animationProgress >= 1 && (isHost || hasViewedMine)}
+                                revealNames={closed && goalsRevealed}
                             />
                         </div>
                         <div className="p-3 bg-slate-50 border-t space-y-2">
@@ -403,10 +431,10 @@ function App() {
                             ) : (
                                 <div className="space-y-2">
                                     {myP && !hasViewedMine && (
-                                        <button onClick={() => { setHasViewedMine(true); play([myP], 2800); }} className="w-full bg-blue-600 text-white py-4 rounded-xl font-black">結果を見る</button>
+                                        <button onClick={() => { setHasViewedMine(true); play([myP], 2800, () => setGoalsRevealed(true)); }} className="w-full bg-blue-600 text-white py-4 rounded-xl font-black">結果を見る</button>
                                     )}
                                     {isHost && (
-                                        <button onClick={() => play(participants, 3500)} className="w-full bg-slate-900 text-white py-4 rounded-xl font-black">全員の結果を見る</button>
+                                        <button onClick={() => play(participants, 3500, () => setGoalsRevealed(true))} className="w-full bg-slate-900 text-white py-4 rounded-xl font-black">全員の結果を見る</button>
                                     )}
                                     {myP && hasViewedMine && !isHost && (
                                         <p className="text-center text-[10px] font-bold text-slate-400 py-2">結果を確認しました</p>
@@ -478,7 +506,7 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
         const x = e.clientX - r.left, y = e.clientY - r.top, p = 30;
         const s = (dim.w - p * 2) / Math.max(1, room.lineCount - 1);
         const nearestIdx = Math.max(0, Math.min(Math.floor((x - p + s / 2) / s), room.lineCount - 2));
-        const yp = Math.round(((y - 40) / (dim.h - 95)) * 100);
+        const yp = Math.round(((y - 45) / (dim.h - 95)) * 100);
         if (yp > 5 && yp < 95) onAddLine(nearestIdx, yp);
     };
     return (
@@ -509,15 +537,23 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
                         else if (l.lineIndex === cur - 1) { path.push({ x: cur, y: l.y }); cur--; path.push({ x: cur, y: l.y }); }
                     });
                     path.push({ x: cur, y: 100 });
-                    const raw = animationProgress * (path.length - 1);
-                    const pathIndex = Math.min(Math.floor(raw), path.length - 1);
-                    const rem = pathIndex < path.length - 1 ? raw - pathIndex : 0;
-                    let cx = getX(path[pathIndex].x);
-                    let cy = 45 + (path[pathIndex].y / 100) * (dim.h - 95);
-                    if (pathIndex < path.length - 1) {
-                        const p2 = path[pathIndex + 1];
-                        cx += (getX(p2.x) - cx) * rem;
-                        cy += (45 + (p2.y / 100) * (dim.h - 95) - cy) * rem;
+                    const px = path.map(pt => ({ x: getX(pt.x), y: 45 + (pt.y / 100) * (dim.h - 95) }));
+                    const segs = [];
+                    let total = 0;
+                    for (let k = 0; k < px.length - 1; k++) {
+                        const len = Math.hypot(px[k + 1].x - px[k].x, px[k + 1].y - px[k].y);
+                        segs.push(len); total += len;
+                    }
+                    let target = animationProgress * total;
+                    let cx = px[px.length - 1].x, cy = px[px.length - 1].y;
+                    for (let k = 0; k < segs.length; k++) {
+                        if (target <= segs[k] || k === segs.length - 1) {
+                            const f = segs[k] > 0 ? Math.min(target / segs[k], 1) : 0;
+                            cx = px[k].x + (px[k + 1].x - px[k].x) * f;
+                            cy = px[k].y + (px[k + 1].y - px[k].y) * f;
+                            break;
+                        }
+                        target -= segs[k];
                     }
                     const av = AVATARS.find(a => a.id === p.avatarId) || AVATARS[0];
                     return <image key={p.uid} href={av.chibi} x={cx - 18} y={cy - 18} width="36" height="36" />;
