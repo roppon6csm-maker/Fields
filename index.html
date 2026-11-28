@@ -36,7 +36,7 @@ const firebaseConfig = {
     appId: "1:563406816716:web:f4e638d73684952e634969"
 };
 const APP_ID = "papikko-song-amida";
-const APP_VER = "3.4.0";
+const APP_VER = "3.4.1";
 if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 
@@ -139,12 +139,19 @@ function App() {
 
     const createRoom = async (config) => {
         setError(null);
-        const rid = Math.random().toString(36).substring(2, 8).toUpperCase();
+        let rid = Math.random().toString(36).substring(2, 8).toUpperCase();
         const data = {
             id: rid, title: config.title, lineCount: config.lineCount, items: config.items,
             status: 'open', creatorUid: uid, takenStarts: {}
         };
         try {
+            for (let attempt = 0; attempt < 5; attempt++) {
+                const existing = await roomDoc(rid).get();
+                if (!existing.exists) break;
+                rid = Math.random().toString(36).substring(2, 8).toUpperCase();
+                data.id = rid;
+            }
+            if ((await roomDoc(rid).get()).exists) throw new Error('id-collision');
             await roomDoc(rid).set(data);
             rememberHost(rid);
             localStorage.removeItem(hostOnlyKey(rid, uid));
@@ -218,6 +225,10 @@ function App() {
                 const snap = await tx.get(rRef);
                 if (!snap.exists) throw new Error('missing');
                 if (snap.data().status !== 'open') throw new Error('closed');
+                const allSnap = await tx.get(partsCol(room.id));
+                let count = 0, alreadyInTx = false;
+                allSnap.forEach(d => { count++; if (d.id === uid) alreadyInTx = true; });
+                if (!alreadyInTx && count >= (snap.data().lineCount || room.lineCount)) throw new Error('full');
                 const prevSnap = await tx.get(pRef);
                 const prev = prevSnap.exists ? prevSnap.data() : null;
                 tx.set(pRef, {
@@ -232,7 +243,7 @@ function App() {
             setLocalLines(0);
             setStep('lobby');
         } catch (e) {
-            setError('登録に失敗しました');
+            setError(e.message === 'full' ? 'この部屋は満員です' : '登録に失敗しました');
         }
     };
 
@@ -539,7 +550,8 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
     const winnerMap = useMemo(() => {
         if (!revealNames) return {};
         const map = {};
-        const allLines = participants.flatMap(p => p.lines || []).sort((a, b) => a.y - b.y);
+        const seenLines = new Set();
+        const allLines = participants.flatMap(p => p.lines || []).filter(l => { const k = l.lineIndex + ':' + l.y; if (seenLines.has(k)) return false; seenLines.add(k); return true; }).sort((a, b) => a.y - b.y);
         animatingUsers.forEach(p => {
             if (!p || p.startIndex === null || p.startIndex === undefined) return;
             let cur = Number(p.startIndex);
@@ -585,7 +597,8 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
                 ))}
                 {animatingUsers.map(p => {
                     if (!p || p.startIndex === null || p.startIndex === undefined) return null;
-                    const allLines = participants.flatMap(x => x.lines || []).sort((a, b) => a.y - b.y);
+                    const seenLines2 = new Set();
+                    const allLines = participants.flatMap(x => x.lines || []).filter(l => { const k = l.lineIndex + ':' + l.y; if (seenLines2.has(k)) return false; seenLines2.add(k); return true; }).sort((a, b) => a.y - b.y);
                     let cur = Number(p.startIndex);
                     const path = [{ x: cur, y: 0 }];
                     allLines.forEach(l => {
