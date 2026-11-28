@@ -36,7 +36,7 @@ const firebaseConfig = {
     appId: "1:563406816716:web:f4e638d73684952e634969"
 };
 const APP_ID = "papikko-song-amida";
-const APP_VER = "3.3.7";
+const APP_VER = "3.4.0";
 if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 
@@ -84,7 +84,7 @@ function App() {
     const [loading, setLoading] = useState(false);
     const [roomIdInput, setRoomIdInput] = useState('');
     const [nickname, setNickname] = useState('');
-    const [selectedStartIndex, setSelectedStartIndex] = useState(null);
+    const [pendingStart, setPendingStart] = useState(null);
     const [selectedAvatarId, setSelectedAvatarId] = useState(AVATARS[0].id);
     const [error, setError] = useState(null);
     const [animatingUsers, setAnimatingUsers] = useState([]);
@@ -127,7 +127,7 @@ function App() {
         }, (e) => setError('部屋を読めません: ' + (e.code || e.message)));
         const unsubP = partsCol(room.id).onSnapshot((s) => {
             const list = [];
-            s.forEach(d => list.push({ id: d.id, ...d.data(), startIndex: Number(d.data().startIndex) }));
+            s.forEach(d => { const raw = d.data(); list.push({ id: d.id, ...raw, startIndex: (raw.startIndex === null || raw.startIndex === undefined) ? null : Number(raw.startIndex) }); });
             setParticipants(list);
             setPartsReady(true);
             const me = list.find(p => p.uid === uid);
@@ -206,9 +206,11 @@ function App() {
     };
 
     const register = async (asHost) => {
-        if (!nickname.trim() || selectedStartIndex === null || !room) return;
+        if (!nickname.trim() || !room) return;
         setError(null);
         if (asHost) claimHost();
+        const alreadyIn = participants.some(p => p.uid === uid);
+        if (!alreadyIn && participants.length >= room.lineCount) { setError('この部屋は満員です'); return; }
         try {
             await db.runTransaction(async (tx) => {
                 const rRef = roomDoc(room.id);
@@ -216,20 +218,10 @@ function App() {
                 const snap = await tx.get(rRef);
                 if (!snap.exists) throw new Error('missing');
                 if (snap.data().status !== 'open') throw new Error('closed');
-                const taken = snap.data().takenStarts || {};
-                const key = String(selectedStartIndex);
-                if (taken[key] && taken[key] !== uid) throw new Error('taken');
-                if (participants.some(p => Number(p.startIndex) === selectedStartIndex && p.uid !== uid)) throw new Error('taken');
                 const prevSnap = await tx.get(pRef);
                 const prev = prevSnap.exists ? prevSnap.data() : null;
-                const roomUpdate = { [`takenStarts.${key}`]: uid };
-                if (prev && Number(prev.startIndex) !== selectedStartIndex) {
-                    const oldKey = String(Number(prev.startIndex));
-                    if (taken[oldKey] === uid) roomUpdate[`takenStarts.${oldKey}`] = firebase.firestore.FieldValue.delete();
-                }
-                tx.update(rRef, roomUpdate);
                 tx.set(pRef, {
-                    uid, nickname: nickname.trim(), startIndex: selectedStartIndex,
+                    uid, nickname: nickname.trim(), startIndex: (prev && prev.startIndex !== undefined) ? prev.startIndex : null,
                     avatarId: selectedAvatarId, lines: (prev && prev.lines) || []
                 });
             });
@@ -240,7 +232,33 @@ function App() {
             setLocalLines(0);
             setStep('lobby');
         } catch (e) {
-            setError(e.message === 'taken' ? 'そのスタート位置は先に取られました' : '登録に失敗しました');
+            setError('登録に失敗しました');
+        }
+    };
+
+    const claimStart = async (idx) => {
+        if (!room) return;
+        setError(null);
+        try {
+            await db.runTransaction(async (tx) => {
+                const rRef = roomDoc(room.id);
+                const pRef = partDoc(room.id, uid);
+                const snap = await tx.get(rRef);
+                if (!snap.exists) throw new Error('missing');
+                if (snap.data().status !== 'open') throw new Error('closed');
+                const taken = snap.data().takenStarts || {};
+                const key = String(idx);
+                if (taken[key] && taken[key] !== uid) throw new Error('taken');
+                const pSnap = await tx.get(pRef);
+                if (!pSnap.exists) throw new Error('missing');
+                if (pSnap.data().startIndex !== null && pSnap.data().startIndex !== undefined) throw new Error('claimed');
+                tx.update(rRef, { [`takenStarts.${key}`]: uid });
+                tx.update(pRef, { startIndex: idx });
+            });
+            setPendingStart(null);
+        } catch (e) {
+            setPendingStart(null);
+            setError(e.message === 'taken' ? 'その場所は先に取られました' : '場所を取れませんでした');
         }
     };
 
@@ -254,6 +272,9 @@ function App() {
 
     const completeEntry = () => {
         if (!room) return;
+        const meNow = participants.find(p => p.uid === uid);
+        if (!meNow || meNow.startIndex === null || meNow.startIndex === undefined) return;
+        if (Math.min(2, Math.max(meNow.lines?.length || 0, localLines)) < 2) return;
         localStorage.setItem(entryKey(room.id, uid), '1');
         setEntryDone(true);
     };
@@ -283,6 +304,7 @@ function App() {
 
     const closeRoom = async () => {
         if (!room || !isHost || participants.length < room.lineCount) return;
+        if (!participants.every(p => p.startIndex !== null && p.startIndex !== undefined)) return;
         try {
             await roomDoc(room.id).update({ status: 'closed' });
         } catch (e) {
@@ -314,17 +336,13 @@ function App() {
 
     const myP = participants.find(p => p.uid === uid);
     const myL = Math.min(2, Math.max(myP?.lines?.length || 0, localLines));
+    const myStart = (myP && myP.startIndex !== null && myP.startIndex !== undefined) ? Number(myP.startIndex) : null;
     const closed = room?.status === 'closed';
     const isHost = !!(room && (room.creatorUid === uid || claimedHost || readHosts().includes(room.id)));
-    const full = !!(room && participants.length >= room.lineCount);
+    const allStarted = !!(room && participants.length > 0 && participants.every(p => p.startIndex !== null && p.startIndex !== undefined));
+    const full = !!(room && participants.length >= room.lineCount && allStarted);
+    const waitingStart = room ? participants.filter(p => p.startIndex === null || p.startIndex === undefined).length : 0;
     const revealGoals = closed && goalsRevealed;
-    const occupant = (i) => participants.find(p => Number(p.startIndex) === i);
-    const slotTaken = (i) => {
-        const person = occupant(i);
-        const owner = (room?.takenStarts || {})[String(i)];
-        return !!((person && person.uid !== uid) || (owner && owner !== uid));
-    };
-    const openSlots = room ? Array.from({ length: room.lineCount }).map((_, i) => i).filter(i => !slotTaken(i)) : [];
 
     return (
         <div className="min-h-dvh flex flex-col max-w-md mx-auto px-3 py-3 bg-slate-50 overflow-hidden">
@@ -351,8 +369,15 @@ function App() {
                 <div className="flex-1 flex flex-col space-y-3">
                     <h2 className="text-xl font-black">参加登録</h2>
                     <div className="bg-white p-5 rounded-[2.5rem] space-y-5 border overflow-y-auto no-scrollbar">
-                        <p className="text-[11px] font-bold text-slate-400">{room.title} / 全{room.lineCount}枠中 残り{openSlots.length}枠</p>
-                        {participants.length > 0 && <p className="text-[10px] font-bold text-slate-500">参加済: {participants.map(p => `${p.nickname}(${Number(p.startIndex) + 1})`).join('、')}</p>}
+                        <p className="text-[11px] font-bold text-slate-400">{room.title} / 全{room.lineCount}枠</p>
+                        {room.creatorUid === uid && (
+                            <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 space-y-2">
+                                <p className="text-[10px] font-black text-blue-600">共有リンク（お友達に送る用）</p>
+                                <p className="text-[11px] font-mono font-bold text-slate-600 break-all select-all">{`${window.location.origin}${window.location.pathname}?room=${room.id}`}</p>
+                                <button onClick={copyInvite} className="w-full bg-blue-600 text-white text-xs font-black py-2.5 rounded-lg">{copySuccess ? 'コピーしました' : 'リンクをコピー'}</button>
+                            </div>
+                        )}
+                        {participants.length > 0 && <p className="text-[10px] font-bold text-slate-500">参加済: {participants.map(p => (p.startIndex === null || p.startIndex === undefined) ? p.nickname : `${p.nickname}(${Number(p.startIndex) + 1}番)`).join('、')}</p>}
                         <input value={nickname} onChange={e => setNickname(e.target.value)} placeholder="ニックネーム" className="w-full p-3 border-2 border-slate-50 rounded-xl font-bold" />
                         <div className="grid grid-cols-3 gap-2">
                             {AVATARS.map(a => (
@@ -361,15 +386,9 @@ function App() {
                                 </button>
                             ))}
                         </div>
-                        {!partsReady && <p className="text-center text-[10px] font-bold text-slate-400">空き枠を確認しています</p>}
-                        <div className="grid grid-cols-5 gap-1.5">
-                            {openSlots.map(i => (
-                                <button key={i} disabled={!partsReady} onClick={() => setSelectedStartIndex(i)} className={`p-3 border-2 rounded-xl font-black ${selectedStartIndex === i ? 'bg-blue-600 text-white border-blue-600' : 'text-slate-400 border-slate-100'}`}>{i + 1}</button>
-                            ))}
-                        </div>
                     </div>
-                    <button onClick={() => register(false)} disabled={!partsReady || !nickname.trim() || selectedStartIndex === null} className="w-full bg-blue-600 text-white font-black py-4 rounded-xl disabled:opacity-30">参加する</button>
-                    <button onClick={() => register(true)} disabled={!partsReady || !nickname.trim() || selectedStartIndex === null} className="w-full bg-slate-900 text-white font-black py-4 rounded-xl disabled:opacity-30">管理人として参加する</button>
+                    <button onClick={() => register(false)} disabled={!nickname.trim()} className="w-full bg-blue-600 text-white font-black py-4 rounded-xl disabled:opacity-30">参加する</button>
+                    <button onClick={() => register(true)} disabled={!nickname.trim()} className="w-full bg-slate-900 text-white font-black py-4 rounded-xl disabled:opacity-30">管理人として参加する</button>
                     <button onClick={becomeHostOnly} className="w-full text-slate-400 text-[11px] font-bold underline">参加者にならず進行だけする</button>
                 </div>
             )}
@@ -388,15 +407,15 @@ function App() {
                         {step === 'lobby' && !hostOnly && (
                             <div className={`p-3 border-b ${entryDone ? 'bg-emerald-50' : 'bg-amber-50'}`}>
                                 <p className={`text-sm font-black ${entryDone ? 'text-emerald-700' : 'text-amber-700'}`}>
-                                    {entryDone ? 'エントリー完了' : `横線 ${myL}/2。エントリー完了まで未参加`}
+                                    {entryDone ? 'エントリー完了' : myStart === null ? 'スタート地点を選んで下さい' : myL >= 2 ? 'あみだ線 2/2。エントリー完了を押してください' : '好きな場所をタップしてあみだ線を2本増やして下さい'}
                                 </p>
-                                <p className="text-[11px] font-bold text-slate-500">{entryDone ? 'この画面を閉じても参加は残ります' : '縦線のあいだを2回タップして、下のボタンを押してください'}</p>
+                                <p className="text-[11px] font-bold text-slate-500">{entryDone ? 'この画面を閉じても参加は残ります' : myStart === null ? '縦線の上端をタップして場所を取ってください。決めたら変更できません' : `横線 ${myL}/2。置いた線はやり直しできません`}</p>
                             </div>
                         )}
                         {step === 'lobby' && hostOnly && (
                             <div className="p-3 border-b bg-slate-900 text-white text-sm font-black">進行モード。参加者にはなりません</div>
                         )}
-                        <div className="flex-1">
+                        <div className="flex-1 relative min-h-0">
                             <AmidaBoard
                                 room={room}
                                 participants={participants}
@@ -405,7 +424,9 @@ function App() {
                                 animatingUsers={animatingUsers}
                                 animationProgress={animationProgress}
                                 myL={myL}
-                                canDraw={!hostOnly && !closed && !entryDone}
+                                canDraw={!hostOnly && !closed && !entryDone && myStart !== null && pendingStart === null}
+                                canClaim={!!myP && !hostOnly && !closed && myStart === null && pendingStart === null}
+                                onSelectStart={(i) => setPendingStart(i)}
                                 revealGoals={revealGoals}
                                 revealNames={closed && goalsRevealed}
                             />
@@ -414,15 +435,15 @@ function App() {
                             {step === 'lobby' ? (
                                 <>
                                     {!hostOnly && !entryDone && (
-                                        <button disabled={myL < 2} onClick={completeEntry} className={`w-full py-5 rounded-xl font-black text-lg ${myL >= 2 ? 'bg-blue-600 text-white pulse' : 'bg-slate-200 text-slate-400'}`}>
-                                            {myL >= 2 ? 'エントリー完了' : `あと ${2 - myL} 本引いてエントリー完了`}
+                                        <button disabled={myStart === null || myL < 2} onClick={completeEntry} className={`w-full py-5 rounded-xl font-black text-lg ${myStart !== null && myL >= 2 ? 'bg-blue-600 text-white pulse' : 'bg-slate-200 text-slate-400'}`}>
+                                            {myStart === null ? 'スタート地点を選んでください' : myL >= 2 ? 'エントリー完了' : `あと ${2 - myL} 本引いてエントリー完了`}
                                         </button>
                                     )}
                                     {!hostOnly && entryDone && !isHost && (
                                         <p className="text-center text-xs font-black text-slate-500 py-3">{full ? '全員揃いました。管理人の締め切りを待っています' : '全員が揃うまで結果は出ません'}</p>
                                     )}
                                     {isHost && !full && (
-                                        <p className="text-center text-xs font-black text-slate-500 py-2">全員揃うまで締め切りできません（{participants.length}/{room.lineCount}）</p>
+                                        <p className="text-center text-xs font-black text-slate-500 py-2">{participants.length < room.lineCount ? `全員揃うまで締め切りできません（${participants.length}/${room.lineCount}）` : `全員がスタート地点を取るまで締め切りできません（スタート待ち ${waitingStart}名）`}</p>
                                     )}
                                     {isHost && full && (
                                         <button onClick={closeRoom} className="w-full bg-slate-900 text-white py-4 rounded-xl font-black">エントリーを締め切ってアミダをみる</button>
@@ -445,12 +466,32 @@ function App() {
                     </div>
                 </div>
             )}
+
+            {pendingStart !== null && room && (
+                <div className="fixed inset-x-3 bottom-24 z-50 max-w-md mx-auto bg-white border-2 border-slate-100 shadow-2xl rounded-2xl p-4 space-y-3">
+                    <p className="text-center text-[11px] font-black text-slate-400">スタート地点 {pendingStart + 1}番</p>
+                    <p className="text-center font-black text-slate-800">この場所でよろしいですか？</p>
+                    <div className="grid grid-cols-2 gap-2">
+                        <button onClick={() => setPendingStart(null)} className="py-3 rounded-xl bg-slate-100 text-slate-500 font-black">いいえ</button>
+                        <button onClick={() => claimStart(pendingStart)} className="py-3 rounded-xl bg-blue-600 text-white font-black">はい</button>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
 
+const PART_EMOJIS = '🍠 🍟 🍔 🍊 🧀 🥗 🍈 🍎 🍙 🍞';
+const DOUBLE_NOTES = {
+    6: '(🍠🍎)(🍟🍈)(🧀🍞)(🍔🥗)は1名で2種を歌う。',
+    7: '(🍠🍎)(🍟🍈)(🧀🍞)は1名で2種を歌う。',
+    8: '(🍠🍎)(🧀🍞)は1名で2種を歌う。',
+    9: '(🍠🍎)は1名で2種を歌う。'
+};
+
 function CreateRoomView({ onCreate, onCancel }) {
     const [lineCount, setLineCount] = useState(4);
+    const [emojiCopied, setEmojiCopied] = useState(false);
     const [title, setTitle] = useState('');
     const [items, setItems] = useState(Array(4).fill(''));
     useEffect(() => {
@@ -471,13 +512,20 @@ function CreateRoomView({ onCreate, onCancel }) {
                         <input key={idx} placeholder={`結果 ${idx + 1}`} value={it} onChange={e => { const n = [...items]; n[idx] = e.target.value; setItems(n); }} className="p-3 border-2 border-slate-50 rounded-xl text-sm font-bold" />
                     ))}
                 </div>
+                <div className="space-y-2">
+                    <div className="flex items-center gap-2">
+                        <p className="flex-1 text-lg tracking-wider select-all">{PART_EMOJIS}</p>
+                        <button onClick={async () => { try { await navigator.clipboard.writeText(PART_EMOJIS); } catch (e) { prompt('絵文字', PART_EMOJIS); } setEmojiCopied(true); setTimeout(() => setEmojiCopied(false), 2000); }} className="shrink-0 bg-blue-50 text-blue-600 text-[10px] font-black px-3 py-2 rounded-full">{emojiCopied ? 'コピーしました' : 'コピー'}</button>
+                    </div>
+                    <p className="text-[11px] font-bold text-slate-500">10種のパートを{lineCount}名で歌う歌詞割り。{DOUBLE_NOTES[lineCount] || ''}</p>
+                </div>
             </div>
             <button onClick={() => { if (title && !items.some(x => !x)) onCreate({ title, lineCount, items }); else alert('タイトルと全ての結果を入力'); }} className="bg-blue-600 text-white font-black py-4 rounded-xl">公開してお友達を呼ぶ</button>
         </div>
     );
 }
 
-function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, animationProgress, myL, canDraw, revealGoals, revealNames }) {
+function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, animationProgress, myL, canDraw, canClaim, onSelectStart, revealGoals, revealNames }) {
     const containerRef = useRef(null);
     const [dim, setDim] = useState({ w: 0, h: 0 });
     useEffect(() => {
@@ -493,7 +541,7 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
         const map = {};
         const allLines = participants.flatMap(p => p.lines || []).sort((a, b) => a.y - b.y);
         animatingUsers.forEach(p => {
-            if (!p) return;
+            if (!p || p.startIndex === null || p.startIndex === undefined) return;
             let cur = Number(p.startIndex);
             allLines.forEach(l => { if (l.lineIndex === cur) cur++; else if (l.lineIndex === cur - 1) cur--; });
             map[cur] = p.nickname;
@@ -501,25 +549,33 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
         return map;
     }, [revealNames, animatingUsers, participants]);
     const handlePointerDown = (e) => {
-        if (!canDraw || myL >= 2 || !dim.w) return;
+        if (!dim.w) return;
         const r = containerRef.current.getBoundingClientRect();
         const x = e.clientX - r.left, y = e.clientY - r.top, p = 30;
         const s = (dim.w - p * 2) / Math.max(1, room.lineCount - 1);
+        if (canClaim) {
+            if (y > 80) return;
+            const col = Math.max(0, Math.min(Math.round((x - p) / s), room.lineCount - 1));
+            const occupied = participants.some(q => q.startIndex !== null && q.startIndex !== undefined && Number(q.startIndex) === col) || (room.takenStarts && room.takenStarts[String(col)]);
+            if (!occupied) onSelectStart(col);
+            return;
+        }
+        if (!canDraw || myL >= 2) return;
         const nearestIdx = Math.max(0, Math.min(Math.floor((x - p + s / 2) / s), room.lineCount - 2));
         const yp = Math.round(((y - 45) / (dim.h - 95)) * 100);
         if (yp > 5 && yp < 95) onAddLine(nearestIdx, yp);
     };
     return (
-        <div ref={containerRef} className="w-full h-full p-2" onPointerDown={handlePointerDown} style={{ touchAction: 'none' }}>
+        <div ref={containerRef} className="absolute inset-0 p-2" onPointerDown={handlePointerDown} style={{ touchAction: 'none' }}>
             <svg className="w-full h-full" style={{ overflow: 'visible' }}>
                 {Array.from({ length: room.lineCount }).map((_, i) => {
-                    const person = participants.find(x => Number(x.startIndex) === i);
+                    const person = participants.find(x => x.startIndex !== null && x.startIndex !== undefined && Number(x.startIndex) === i);
                     const active = person?.uid === myUid && canDraw && myL < 2;
                     const av = person ? AVATARS.find(a => a.id === person.avatarId) : null;
                     return (
                         <g key={i}>
                             <line x1={getX(i)} y1="45" x2={getX(i)} y2={dim.h - 45} stroke={active ? '#3b82f6' : '#f1f5f9'} strokeWidth={active ? '5' : '3'} strokeLinecap="round" />
-                            <text x={getX(i)} y="20" textAnchor="middle" fontSize="9" className={`font-black ${active ? 'fill-blue-600' : 'fill-slate-300'}`}>{person?.nickname || i + 1}</text>
+                            <text x={getX(i)} y="20" textAnchor="middle" fontSize="9" className={`font-black ${active || (canClaim && !person) ? 'fill-blue-600' : 'fill-slate-300'}`}>{person?.nickname || i + 1}</text>
                             {av && <image href={av.face} x={getX(i) - 10} y="25" width="20" height="20" />}
                         </g>
                     );
@@ -528,7 +584,7 @@ function AmidaBoard({ room, participants, onAddLine, myUid, animatingUsers, anim
                     <line key={i} x1={getX(l.lineIndex)} y1={45 + (l.y / 100) * (dim.h - 95)} x2={getX(l.lineIndex + 1)} y2={45 + (l.y / 100) * (dim.h - 95)} stroke="#cbd5e1" strokeWidth="2.5" strokeLinecap="round" />
                 ))}
                 {animatingUsers.map(p => {
-                    if (!p) return null;
+                    if (!p || p.startIndex === null || p.startIndex === undefined) return null;
                     const allLines = participants.flatMap(x => x.lines || []).sort((a, b) => a.y - b.y);
                     let cur = Number(p.startIndex);
                     const path = [{ x: cur, y: 0 }];
