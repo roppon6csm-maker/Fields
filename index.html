@@ -36,7 +36,7 @@ const firebaseConfig = {
     appId: "1:563406816716:web:f4e638d73684952e634969"
 };
 const APP_ID = "papikko-song-amida";
-const APP_VER = "3.4.1";
+const APP_VER = "3.4.2";
 if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
 const db = firebase.firestore();
 
@@ -142,7 +142,7 @@ function App() {
         let rid = Math.random().toString(36).substring(2, 8).toUpperCase();
         const data = {
             id: rid, title: config.title, lineCount: config.lineCount, items: config.items,
-            status: 'open', creatorUid: uid, takenStarts: {}
+            status: 'open', creatorUid: uid, takenStarts: {}, participantCount: 0
         };
         try {
             for (let attempt = 0; attempt < 5; attempt++) {
@@ -225,12 +225,14 @@ function App() {
                 const snap = await tx.get(rRef);
                 if (!snap.exists) throw new Error('missing');
                 if (snap.data().status !== 'open') throw new Error('closed');
-                const allSnap = await tx.get(partsCol(room.id));
-                let count = 0, alreadyInTx = false;
-                allSnap.forEach(d => { count++; if (d.id === uid) alreadyInTx = true; });
-                if (!alreadyInTx && count >= (snap.data().lineCount || room.lineCount)) throw new Error('full');
                 const prevSnap = await tx.get(pRef);
                 const prev = prevSnap.exists ? prevSnap.data() : null;
+                if (!prev) {
+                    let count = snap.data().participantCount;
+                    if (typeof count !== 'number') count = participants.length;
+                    if (count >= (snap.data().lineCount || room.lineCount)) throw new Error('full');
+                    tx.update(rRef, { participantCount: count + 1 });
+                }
                 tx.set(pRef, {
                     uid, nickname: nickname.trim(), startIndex: (prev && prev.startIndex !== undefined) ? prev.startIndex : null,
                     avatarId: selectedAvatarId, lines: (prev && prev.lines) || []
